@@ -176,6 +176,13 @@ function prepareGit(task: Extract<Task, { shellSolution: string }>): string | nu
 
 export const useWorkspace = create<WorkspaceState>((set, get) => {
   const print = (kind: LogKind, text: string) => get().print(kind, text);
+  // Reopening even the same task gives it a new sandbox session.
+  let visit = 0;
+  const currentVisit = () => {
+    const started = visit;
+    const task = get().task;
+    return () => started === visit && task === get().task;
+  };
 
   const sandbox = () => {
     if (!enginePromise) {
@@ -201,14 +208,17 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
   /** Runs sandbox work one job at a time, in order, and keeps `status` in sync. */
   let queue: Promise<void> = Promise.resolve();
   let pending = 0;
-  const withSandbox = (work: (s: { engine: SandboxEngine; checker: Checker }) => Promise<void>) => {
+  const withSandbox = (work: (s: { engine: SandboxEngine; checker: Checker }) => Promise<void>, alive = () => true) => {
     pending++;
     const job = async () => {
       try {
+        if (!alive()) return;
         const s = await sandbox();
+        if (!alive()) return;
         set({ status: 'busy' });
         await work(s);
       } catch (e) {
+        if (!alive()) return;
         const message =
           e instanceof SolutionError ? `Ошибка в самом задании: ${e.message}` : e instanceof Error ? e.message : String(e);
         print('error', message);
@@ -221,7 +231,10 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
     return queue;
   };
 
-  const refreshSchema = async (engine: SandboxEngine) => set({ schema: await engine.introspect() });
+  const refreshSchema = async (engine: SandboxEngine, alive = () => true) => {
+    const schema = await engine.introspect();
+    if (alive()) set({ schema });
+  };
 
   const printError = (error: SqlError) => {
     print('error', formatSqlError(error));
@@ -253,7 +266,11 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
     plan: null,
     tab: 'result',
 
-    setCode: (code) => set({ code, error: null }),
+    setCode: (code) => {
+      set({ code, error: null });
+      // The progress store already batches writes and flushes on pagehide.
+      saveDraft();
+    },
     setTab: (tab) => set({ tab }),
     setTaskTab: (taskTab) => set({ taskTab }),
     print: (kind, text) =>
@@ -263,11 +280,14 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
     openTask: async (task) => {
       if (task.type === 'drill') return; // drill tasks live in the trainer, not in the lesson player
       saveDraft();
+      visit++;
       const lesson = lessonOf(task);
       const progress = selectTask(task)(useProgress.getState());
       set({
         task,
         lesson,
+        checkingTaskId: null,
+        checkProgress: '',
         taskTab: lesson.tasks[0].id === task.id && !progress.solved ? 'theory' : 'task',
         code: 'solution' in task ? (progress.draft ?? task.starter) : '',
         selected: [],
@@ -295,12 +315,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         return;
       }
       if (!isSqlTask(task)) return;
+      const alive = currentVisit();
       await withSandbox(async ({ engine }) => {
-        if (get().task?.id !== task.id) return; // a later navigation superseded this one
         await engine.reset(task.setupSql);
-        await refreshSchema(engine);
-        print('info', `Задание «${task.title}»: база подготовлена`);
-      });
+        if (!alive()) return;
+        await refreshSchema(engine, alive);
+        if (alive()) print('info', `Задание «${task.title}»: база подготовлена`);
+      }, alive);
     },
 
     goRelative: (delta) => {
@@ -325,6 +346,10 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
 
     resetDatabase: () => {
       const current = get().task;
+      if (!current) return Promise.resolve();
+      visit++;
+      const alive = currentVisit();
+      set({ checkingTaskId: null, checkProgress: '', verdict: null });
       if (current && 'shellSolution' in current) {
         const failure = prepareGit(current);
         if (failure) print('error', failure);
@@ -344,11 +369,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         return started;
       }
       return withSandbox(async ({ engine }) => {
-        await engine.reset(get().task?.setupSql ?? '');
-        await refreshSchema(engine);
+        await engine.reset(current.setupSql);
+        if (!alive()) return;
+        await refreshSchema(engine, alive);
+        if (!alive()) return;
         set({ result: null, plan: null, error: null });
         print('info', 'База возвращена к исходному состоянию задания');
-      });
+      }, alive);
     },
 
     run: () => {
@@ -362,11 +389,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         const api = lessonApi.getState();
         return task.type === 'graphql' ? api.runGraphql() : task.type === 'cors' ? Promise.resolve(api.runFrontend()) : task.type === 'proto' ? Promise.resolve() : api.send();
       }
+      const { code } = get();
+      if (!code.trim() || !isSqlTask(task)) return Promise.resolve();
+      const alive = currentVisit();
       return withSandbox(async ({ engine }) => {
-        const { code } = get();
-        if (!code.trim() || !isSqlTask(get().task)) return;
         print('cmd', firstLine(code));
         const out = await engine.execute(code);
+        if (!alive()) return;
         out.results.forEach((r) => print('ok', summarizeStatement(r)));
         out.notices.forEach((n) => print('info', `NOTICE: ${n}`));
         if (out.error) printError(out.error);
@@ -374,16 +403,18 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
 
         const shown = out.results.findLast((r) => r.columns.length > 0) ?? null;
         set({ result: shown ?? get().result, error: out.error ?? null, ...(shown ? { tab: 'result' as const } : {}) });
-        if (out.results.length > 0) await refreshSchema(engine);
-      });
+        if (out.results.length > 0) await refreshSchema(engine, alive);
+      }, alive);
     },
 
-    explain: () =>
-      withSandbox(async ({ engine }) => {
-        const { code } = get();
-        if (!code.trim() || !isSqlTask(get().task)) return;
+    explain: () => {
+      const { code, task } = get();
+      if (!code.trim() || !isSqlTask(task)) return Promise.resolve();
+      const alive = currentVisit();
+      return withSandbox(async ({ engine }) => {
         print('cmd', `EXPLAIN ${firstLine(code)}`);
         const out = await engine.explain(code, { analyze: true });
+        if (!alive()) return;
         if (out.error) {
           printError(out.error);
           set({ error: out.error });
@@ -391,22 +422,27 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         }
         set({ plan: out.plan, tab: 'plan' });
         print('ok', `План построен${out.plan.analyzed ? ' и выполнен' : ''}: стоимость ${out.plan.root.totalCost.toFixed(0)}`);
-      }),
+      }, alive);
+    },
 
-    explainTarget: () =>
-      withSandbox(async ({ engine }) => {
-        const { task } = get();
-        if (task?.type !== 'plan') return;
+    explainTarget: () => {
+      const { task } = get();
+      if (task?.type !== 'plan') return Promise.resolve();
+      const alive = currentVisit();
+      return withSandbox(async ({ engine }) => {
         print('cmd', `EXPLAIN ${firstLine(task.query)}`);
         const out = await engine.explain(task.query);
+        if (!alive()) return;
         if (out.error) return printError(out.error);
         set({ plan: out.plan, tab: 'plan' });
         print('ok', `План целевого запроса: стоимость ${out.plan.root.totalCost.toFixed(0)}`);
-      }),
+      }, alive);
+    },
 
     check: async () => {
       const { task, selected, code } = get();
       if (!task) return;
+      const alive = currentVisit();
       const progress = useProgress.getState();
 
       if (task.type === 'choice' || task.type === 'review') {
@@ -423,7 +459,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         set({ checkingTaskId: task.id, checkProgress: '' });
         let verdict: CheckResult;
         try {
-          const { draft, cors, graphql, proto } = lessonApi.getState();
+          const { draft, cors, graphql, proto, python } = lessonApi.getState();
           const servers = courseById(task.courseId).servers;
           if (task.type === 'graphql') {
             verdict = await schemaClient().checkGraphql(task, task.server ? servers[task.server] : undefined, {
@@ -433,17 +469,17 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
           } else if (task.type === 'proto') verdict = await schemaClient().checkProto(task, proto?.source ?? '');
           else if (isPythonTask(task)) {
             const { checkPythonTask } = await import('@/checker/fastapiCourse');
-            const python = lessonApi.getState().python;
+            if (!alive()) return;
             verdict = await checkPythonTask(task, { files: python?.files ?? {}, entry: python?.entry }, pythonClient(), (checkProgress) => {
-              if (get().checkingTaskId === task.id) set({ checkProgress });
+              if (alive() && get().checkingTaskId === task.id) set({ checkProgress });
             });
           } else verdict = checkApiTask(task, servers, { draft, cors: cors?.config ?? null });
         } catch (e) {
           verdict = { passed: false, problems: [e instanceof SolutionError ? `Ошибка в самом задании: ${e.message}` : e instanceof Error ? e.message : String(e)] };
         } finally {
-          if (get().checkingTaskId === task.id) set({ checkingTaskId: null, checkProgress: '' });
+          if (alive() && get().checkingTaskId === task.id) set({ checkingTaskId: null, checkProgress: '' });
         }
-        if (get().task?.id !== task.id) return;
+        if (!alive()) return;
         const reward = progress.recordAttempt(task, verdict.passed);
         set({ verdict: { ...verdict, at: Date.now(), reward }, taskTab: 'task' });
         announce(reward);
@@ -455,18 +491,22 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         set({ checkingTaskId: task.id, checkProgress: '' });
         let verdict: CheckResult;
         try {
+          const lab = lessonBroker.getState();
+          const source = lab.client?.source ?? '';
+          const input = task.type === 'client' ? undefined : lab.input();
           const broker = await import('@/checker/broker');
+          if (!alive()) return;
           const scenarios = courseById(task.courseId).scenarios;
           verdict =
             task.type === 'client'
-              ? await broker.checkClientTask(task as BrokerTask, scenarios, lessonBroker.getState().client?.source ?? '', (source, setup, options) => pythonClient().client(source, setup, options))
-              : broker.checkBrokerTask(task as BrokerTask, scenarios, lessonBroker.getState().input());
+              ? await broker.checkClientTask(task as BrokerTask, scenarios, source, (source, setup, options) => pythonClient().client(source, setup, options))
+              : broker.checkBrokerTask(task as BrokerTask, scenarios, input!);
         } catch (e) {
           verdict = { passed: false, problems: [e instanceof SolutionError ? `Ошибка в самом задании: ${e.message}` : e instanceof Error ? e.message : String(e)] };
         } finally {
-          if (get().checkingTaskId === task.id) set({ checkingTaskId: null, checkProgress: '' });
+          if (alive() && get().checkingTaskId === task.id) set({ checkingTaskId: null, checkProgress: '' });
         }
-        if (get().task?.id !== task.id) return;
+        if (!alive()) return;
         const reward = progress.recordAttempt(task, verdict.passed);
         set({ verdict: { ...verdict, at: Date.now(), reward }, taskTab: 'task' });
         announce(reward);
@@ -488,12 +528,12 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
       }
 
       await withSandbox(async ({ engine, checker }) => {
-        if (get().task?.id !== task.id) return;
         print('cmd', 'Проверка решения…');
         const verdict = await checker.check(task, { kind: 'sql', code });
+        if (!alive()) return;
+        await refreshSchema(engine, alive);
+        if (!alive()) return;
         const reward = progress.recordAttempt(task, verdict.passed);
-        progress.saveDraft(task, code);
-        await refreshSchema(engine);
         set({
           verdict: { ...verdict, at: Date.now(), reward },
           error: verdict.error ?? null,
@@ -506,7 +546,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
         verdict.problems.forEach((p) => print('error', p));
         if (verdict.passed) print('ok', reward ? `Решение принято: +${reward.xp} XP` : 'Решение принято');
         announce(reward);
-      });
+      }, alive);
     },
 
     revealHint: () => {
@@ -523,7 +563,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
 
     closeTask: () => {
       saveDraft();
-      set({ task: null, lesson: null, verdict: null, result: null, plan: null, error: null, schema: null });
+      visit++;
+      set({ task: null, lesson: null, verdict: null, result: null, plan: null, error: null, schema: null, checkingTaskId: null, checkProgress: '' });
     },
 
     prepare: (task) => {

@@ -315,7 +315,7 @@ function PythonSolution({ task }: { task: Extract<Task, { project: unknown }> })
           <pre className="md-code whitespace-pre-wrap">{text}</pre>
         </div>
       ))}
-      <Button variant="outline" onClick={() => api.setPythonProject(task.project.solution)}>
+      <Button variant="outline" onClick={() => api.setPythonProject(task.project.solution, task.project.entry)}>
         Вставить в редактор
       </Button>
     </div>
