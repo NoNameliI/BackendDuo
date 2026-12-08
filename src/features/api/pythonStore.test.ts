@@ -49,6 +49,27 @@ describe('python project in the sandbox store', () => {
     expect(Object.keys(store.getState().python?.files ?? {})).toEqual(['app/main.py', 'tests/test_a.py']);
   });
 
+  it('restores the reference entry when inserting the solution after a rename', () => {
+    const store = createApiSandboxStore();
+    store.getState().reset('GET /', { python: start });
+    store.getState().renamePythonFile('main.py', 'renamed.py');
+    store.getState().setPythonProject({ 'main.py': 'solution' }, start.entry);
+    expect(store.getState().python).toMatchObject({ entry: 'main.py', active: 'main.py', open: ['main.py'] });
+  });
+
+  it('does not add a late HTTP response or its log to a reset laboratory', async () => {
+    let finish!: (result: AppRun) => void;
+    mocks.run.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const store = createApiSandboxStore();
+    store.getState().reset('GET /old', { python: start });
+    const send = store.getState().send();
+    store.getState().reset('GET /new', { python: start });
+    finish(run({}, 'old project'));
+    await send;
+    expect(store.getState().exchanges).toEqual([]);
+    expect(store.getState().pythonLog).toEqual([]);
+  });
+
   it('sends the whole project with its groups and writes the app log', async () => {
     mocks.run.mockResolvedValue(run({ output: 'hello\n' }, 'loaded\n'));
     const store = createApiSandboxStore();

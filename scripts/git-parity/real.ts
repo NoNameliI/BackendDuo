@@ -60,8 +60,22 @@ export function runReal(root: string, name: string, script: string): string {
   writeFileSync(join(dir, 'script.sh'), wrapper);
   const output = execFileSync(bash, ['-c', 'bash ./script.sh 2>&1; true'], {
     cwd: dir,
-    env: { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C', LANG: 'C', TERM: 'dumb' },
+    env: {
+      ...process.env,
+      HOME: home,
+      GIT_CONFIG_NOSYSTEM: '1',
+      // Match the simulated shell: finish commits without opening an editor.
+      GIT_EDITOR: 'true',
+      GIT_SEQUENCE_EDITOR: 'true',
+      // Do not let the host mount layout change Git's diagnostics or leak in an enclosing repo.
+      GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
+      GIT_CEILING_DIRECTORIES: dir,
+      LC_ALL: 'C',
+      LANG: 'C',
+      TERM: 'dumb',
+    },
     encoding: 'utf8',
+    timeout: 15_000,
   });
   // Paths of the temporary root are shown as the sandbox's: /home/student and /srv.
   // Progress lines rewritten with "\r" ("Rebasing (1/2)") end up as what a terminal would show.

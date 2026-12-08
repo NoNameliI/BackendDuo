@@ -53,6 +53,19 @@ describe('check of a task that is no longer shown', () => {
     expect(useWorkspace.getState().verdict?.passed).toBe(false);
   });
 
+  it('ignores a previous check after leaving and reopening the same task', async () => {
+    const reopened = task('a');
+    useWorkspace.setState({ task: reopened });
+    const old = useWorkspace.getState().check();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    useWorkspace.getState().closeTask();
+    useWorkspace.setState({ task: reopened });
+    calls[0].done(ok);
+    await old;
+    expect(useWorkspace.getState().verdict).toBeNull();
+    expect(useProgress.getState().recordAttempt).not.toHaveBeenCalled();
+  });
+
   it('a second press on the same task does nothing', async () => {
     const first = useWorkspace.getState().check();
     await vi.waitFor(() => expect(calls).toHaveLength(1));

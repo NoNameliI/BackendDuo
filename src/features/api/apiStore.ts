@@ -165,8 +165,8 @@ export interface ApiSandboxState {
   python: PythonProject | null;
   /** Replaces the text of the active file. */
   setPythonSource: (source: string) => void;
-  /** Replaces all files of the project (the solution inserted from the task panel); the entry and the read-only list stay. */
-  setPythonProject: (files: ProjectFiles) => void;
+  /** Replaces the files and entry with the task's reference project; the read-only list stays. */
+  setPythonProject: (files: ProjectFiles, entry: string) => void;
   openPythonFile: (path: string) => void;
   closePythonTab: (path: string) => void;
   /** File operations answer with an error message in Russian, or null when done. */
@@ -276,10 +276,10 @@ export function createApiSandboxStore(): ApiSandboxStore {
         if (!python || python.readonly.includes(python.active)) return;
         set({ python: { ...python, files: { ...python.files, [python.active]: source } }, docs: { ...get().docs, stale: true } });
       },
-      setPythonProject: (files) => {
+      setPythonProject: (files, entry) => {
         const python = get().python;
-        if (!python) return;
-        set({ python: { ...python, files, active: python.entry, open: [python.entry] }, docs: { ...get().docs, stale: true } });
+        if (!python || !Object.hasOwn(files, entry)) return;
+        set({ python: { ...python, files, entry, active: entry, open: [entry] }, docs: { ...get().docs, stale: true } });
       },
       openPythonFile: (path) => {
         const python = get().python;
@@ -456,6 +456,7 @@ export function createApiSandboxStore(): ApiSandboxStore {
         const graphql = options.graphql;
         const python: PythonProject | null = options.python ? { ...options.python, readonly: options.python.readonly ?? [], active: options.python.entry, open: [options.python.entry] } : null;
         generation++;
+        const alive = current();
         set({
           sending: false,
           draft: fromText(starter),
@@ -468,7 +469,9 @@ export function createApiSandboxStore(): ApiSandboxStore {
                   const now = get().python;
                   return { project: { files: now?.files ?? {}, entry: now?.entry }, groups: now?.groups ?? [] };
                 },
-                (entries) => set({ pythonLog: [...get().pythonLog, ...entries.map((e) => ({ ...e, id: nextId++ }))].slice(-PYTHON_LOG_LIMIT) }),
+                (entries) => {
+                  if (alive()) set({ pythonLog: [...get().pythonLog, ...entries.map((e) => ({ ...e, id: nextId++ }))].slice(-PYTHON_LOG_LIMIT) });
+                },
               )
             : server ? serverEngine(server) : noServer,
           baseUrl: python ? PYTHON_BASE_URL : (server?.def.baseUrl ?? ''),
